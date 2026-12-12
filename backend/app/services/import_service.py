@@ -397,8 +397,12 @@ class ImportService:
         # Set-based delta detection and deletion on the copy
         with temp_engine.begin() as conn:
             conn.execute(text("PRAGMA foreign_keys = ON"))
-            escaped = source_path.replace("'", "''")
-            conn.execute(text(f"ATTACH DATABASE '{escaped}' AS src"))
+            # The import volume is mounted read-only; plain ATTACH opens it read-write.
+            source_uri = f"{Path(source_path).resolve().as_uri()}?mode=ro&immutable=1"
+            conn.execute(
+                text("ATTACH DATABASE :source_uri AS src"),
+                {"source_uri": source_uri},
+            )
             conn.execute(
                 text(
                     "CREATE TEMP TABLE tmp_src AS "
@@ -508,7 +512,7 @@ class ImportService:
         """Create a writable engine on the temp DB with import-friendly pragmas."""
         temp_engine = create_engine(
             f"sqlite:///{temp_db_path}",
-            connect_args={"check_same_thread": False},
+            connect_args={"check_same_thread": False, "uri": True},
         )
         with temp_engine.connect() as conn:
             conn.execute(text("PRAGMA journal_mode = DELETE"))
