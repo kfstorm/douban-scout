@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import ClassVar
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -59,6 +59,7 @@ class ImportService:
     _SORTED_GENRES: ClassVar[list[str]] = sorted(VALID_GENRES, key=len, reverse=True)
 
     _BATCH_SIZE = 1000
+    _CHANGE_ID_CHUNK_SIZE = 10000
 
     def __new__(cls) -> "ImportService":
         """Create singleton instance."""
@@ -412,8 +413,9 @@ class ImportService:
                 )
             )
             # Materialize the delta ids into a regular table (survives the
-            # transaction) so they can be streamed in bounded memory instead of
-            # holding the whole changed-id list in Python.
+            # transaction) so they can be read back in bounded-memory chunks
+            # instead of holding the whole changed-id list in Python.
+            conn.execute(text("DROP TABLE IF EXISTS tmp_change"))
             conn.execute(
                 text(
                     "CREATE TABLE tmp_change AS "
@@ -423,15 +425,23 @@ class ImportService:
                     "OR NOT (m.updated_at IS t.upd)"
                 )
             )
+            conn.execute(text("CREATE INDEX ix_tmp_change_id ON tmp_change(id)"))
 
-            # Delete rows that no longer exist in the source (mirror source DB).
-            # Children are removed explicitly so we do not depend on the
-            # foreign_keys pragma for cascading.
+            # Delete rows that no longer exist in the source (mirror source DB),
+            # plus the changed rows (re-inserted below). Children are removed
+            # explicitly so we do not depend on the foreign_keys pragma for
+            # cascading. Bulk deletes here let the merge loop insert only,
+            # instead of issuing per-row delete queries against the copied DB.
             for table in ["movie_posters", "movie_regions", "movie_genres"]:
                 conn.execute(
                     text(f"DELETE FROM {table} WHERE movie_id NOT IN (SELECT id FROM tmp_src)")
                 )
             conn.execute(text("DELETE FROM movies WHERE id NOT IN (SELECT id FROM tmp_src)"))
+            for table in ["movie_posters", "movie_regions", "movie_genres"]:
+                conn.execute(
+                    text(f"DELETE FROM {table} WHERE movie_id IN (SELECT id FROM tmp_change)")
+                )
+            conn.execute(text("DELETE FROM movies WHERE id IN (SELECT id FROM tmp_change)"))
             conn.execute(text("DETACH DATABASE src"))
 
         with temp_engine.connect() as conn:
@@ -451,33 +461,41 @@ class ImportService:
             temp_engine.dispose()
             return
 
-        # Fetch and merge only the changed rows
-        with Session(temp_engine) as db:
+        # Fetch and merge only the changed rows. Change ids are read in chunks
+        # on short-lived connections that are closed before merging: holding a
+        # read cursor on this same file open while writing forces cache-spill
+        # writes to wait for an exclusive lock the suspended cursor never
+        # releases, which made each batch take minutes instead of seconds.
+        # autoflush is disabled so db.get() in _merge_batch does not flush
+        # pending associations one movie at a time.
+        with Session(temp_engine, autoflush=False) as db:
             # Ensure genres/regions exist (a freshly created target may be empty)
             genre_map, region_map = self._ensure_metadata(db)
             batch: list[dict] = []
             error_count = 0
             processed = 0
-            for douban_id in self._iter_change_ids(temp_engine):
-                row = source_conn.execute(
-                    f"{_SOURCE_ROW_SQL} WHERE douban_id = ?", (str(douban_id),)
-                ).fetchone()
-                if row is None:
-                    continue
-                try:
-                    batch.append(self._build_movie_dict(row, genre_map, region_map))
-                    if len(batch) >= self._BATCH_SIZE:
-                        self._merge_batch(db, batch)
-                        processed += len(batch)
-                        batch = []
-                        self._update_progress(processed, total)
-                except Exception as e:
-                    error_count += 1
-                    logger.error(f"Error processing row {douban_id}: {e}", exc_info=True)
-                    if error_count > self._MAX_ERROR_LOGS:
-                        logger.warning(
-                            f"Suppressing detailed error logs after {error_count} errors"
-                        )
+            for change_ids in self._iter_change_id_chunks(temp_engine):
+                for douban_id in change_ids:
+                    row = source_conn.execute(
+                        f"{_SOURCE_ROW_SQL} WHERE douban_id = ?", (str(douban_id),)
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    try:
+                        batch.append(self._build_movie_dict(row, genre_map, region_map))
+                        if len(batch) >= self._BATCH_SIZE:
+                            self._merge_batch(db, batch)
+                            processed += len(batch)
+                            batch = []
+                            db.commit()
+                            self._update_progress(processed, total)
+                    except Exception as e:
+                        error_count += 1
+                        logger.error(f"Error processing row {douban_id}: {e}", exc_info=True)
+                        if error_count > self._MAX_ERROR_LOGS:
+                            logger.warning(
+                                f"Suppressing detailed error logs after {error_count} errors"
+                            )
 
             if batch:
                 logger.info(f"Merging final batch of {len(batch)} records...")
@@ -500,13 +518,37 @@ class ImportService:
         temp_engine.dispose()
         logger.info(f"Incremental import merged {processed} records with {error_count} errors")
 
-    @staticmethod
-    def _iter_change_ids(temp_engine: Engine) -> Iterator[int]:
-        """Stream the changed movie ids from tmp_change one at a time."""
-        with temp_engine.connect() as conn:
-            cursor = conn.execute(text("SELECT id FROM tmp_change ORDER BY id"))
-            for (row_id,) in cursor:
-                yield int(row_id)
+    @classmethod
+    def _iter_change_id_chunks(cls, temp_engine: Engine) -> Iterator[list[int]]:
+        """Yield changed movie ids in chunks, closing the reader before each yield.
+
+        The connection is released before the caller resumes writing to the
+        same database file, so no read lock is held during the merge.
+        """
+        last_id: int | None = None
+        while True:
+            with temp_engine.connect() as conn:
+                if last_id is None:
+                    rows = conn.execute(
+                        text("SELECT id FROM tmp_change ORDER BY id LIMIT :chunk_size"),
+                        {"chunk_size": cls._CHANGE_ID_CHUNK_SIZE},
+                    ).all()
+                else:
+                    rows = conn.execute(
+                        text(
+                            "SELECT id FROM tmp_change WHERE id > :last_id "
+                            "ORDER BY id LIMIT :chunk_size"
+                        ),
+                        {
+                            "last_id": last_id,
+                            "chunk_size": cls._CHANGE_ID_CHUNK_SIZE,
+                        },
+                    ).all()
+            if not rows:
+                return
+            ids = [int(row[0]) for row in rows]
+            last_id = ids[-1]
+            yield ids
 
     def _open_temp_engine(self, temp_db_path: Path, fresh: bool) -> Engine:
         """Create a writable engine on the temp DB with import-friendly pragmas."""
@@ -514,10 +556,18 @@ class ImportService:
             f"sqlite:///{temp_db_path}",
             connect_args={"check_same_thread": False, "uri": True},
         )
+
+        # synchronous/cache_size are per-connection settings; apply them to
+        # every pooled connection, not just the one checked out here.
+        @event.listens_for(temp_engine, "connect")
+        def _apply_import_pragmas(dbapi_connection, _connection_record) -> None:  # type: ignore[no-untyped-def]
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA synchronous = OFF")
+            cursor.execute("PRAGMA cache_size = -100000")
+            cursor.close()
+
         with temp_engine.connect() as conn:
             conn.execute(text("PRAGMA journal_mode = DELETE"))
-            conn.execute(text("PRAGMA synchronous = OFF"))
-            conn.execute(text("PRAGMA cache_size = -100000"))
             if fresh:
                 Base.metadata.create_all(bind=temp_engine)  # type: ignore[attr-defined]
         return temp_engine
